@@ -1,0 +1,726 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>災害救助ロボットシミュレータ - 改善版</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; overflow: hidden; }
+  body {
+    background: #000;
+    color: #e5e7eb;
+    font-family: "Inter", "Noto Sans JP", system-ui, sans-serif;
+  }
+  #app { position: relative; width: 100vw; height: 100vh; }
+
+  /* --- UI要素 --- */
+  .ui-overlay {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    z-index: 3000;
+    pointer-events: none;
+  }
+
+  .loading {
+    gap: 14px;
+    color: #fbbf24;
+    pointer-events: all;
+    background: rgba(15, 23, 42, 0.8);
+  }
+  .spinner {
+    width: 38px;
+    height: 38px;
+    border: 4px solid #475569;
+    border-top: 4px solid #f59e0b;
+    border-radius: 50%;
+    animation: spin 1s linear infinite;
+  }
+  @keyframes spin { from { transform: rotate(0); } to { transform: rotate(360deg); } }
+
+  /* --- ミッション成功/失敗画面 --- */
+  .mission-result-overlay {
+    background-color: rgba(0, 0, 0, 0);
+    transition: background-color 2.5s ease-in-out;
+    visibility: hidden;
+    pointer-events: all;
+  }
+  .mission-result-overlay.visible {
+    background-color: rgba(15, 23, 42, 0.9);
+    visibility: visible;
+  }
+  .mission-result-message {
+    background: #111827;
+    padding: 24px 32px;
+    border-radius: 12px;
+    max-width: 720px;
+    text-align: center;
+    opacity: 0;
+    transform: translateY(20px);
+    transition: opacity 1s ease-out 2s, transform 1s ease-out 2s;
+    box-shadow: 0 10px 25px rgba(0,0,0,0.5);
+  }
+  .mission-result-overlay.visible .mission-result-message {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  /* 成功時のスタイル */
+  .mission-result-message.success {
+    border: 2px solid #34d399;
+    color: #a7f3d0;
+  }
+  /* 失敗時のスタイル */
+  .mission-result-message.failed {
+    border: 2px solid #ef4444;
+    color: #fecaca;
+  }
+  /* 【追加】リスタートボタンのスタイル */
+  #restart-button {
+    margin-top: 24px;
+    padding: 10px 20px;
+    font-size: 16px;
+    font-weight: 600;
+    color: #f59e0b;
+    background-color: #4a5568;
+    border: 2px solid #6b7280;
+    border-radius: 8px;
+    cursor: pointer;
+    transition: background-color 0.3s, border-color 0.3s;
+    pointer-events: all; /* オーバーレイ内でクリック可能にする */
+  }
+  #restart-button:hover {
+    background-color: #6b7280;
+    border-color: #f59e0b;
+  }
+
+
+  /* --- アクション表示メッセージ --- */
+  .action-display {
+    position: absolute;
+    top: 24px;
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 12px 24px;
+    background: rgba(2, 6, 23, .85);
+    border: 1px solid #334155;
+    border-radius: 12px;
+    color: #fbbf24;
+    font-size: 22px;
+    font-weight: 600;
+    text-align: center;
+    z-index: 2000;
+    box-shadow: 0 8px 18px rgba(0,0,0,.35);
+    backdrop-filter: blur(8px);
+    transition: opacity 0.5s, transform 0.5s;
+    opacity: 0;
+    transform: translateY(-20px) translateX(-50%);
+  }
+  .action-display.visible {
+    opacity: 1;
+    transform: translateY(0) translateX(-50%);
+  }
+
+  /* --- Debris Fall Overlay --- */
+  #debris-fall-overlay {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      z-index: 2999; /* ミッション失敗メッセージの直下 */
+      pointer-events: none;
+      display: none;
+  }
+  .debris-particle {
+      position: absolute;
+      background-color: #4a5568;
+      border-radius: 15%;
+      will-change: transform;
+  }
+
+</style>
+
+<!-- =================================================================================== -->
+<!-- ========================= ▼▼▼ 可変部分 (ここから) ▼▼▼ ============================ -->
+<!-- =================================================================================== -->
+<!--
+  この<script>ブロック内が「可変部分」です。
+  ロボットの動作やカメラワークは固定部分で改善されたため、
+  このシナリオ定義を変更することなく、改善されたシミュレーションが実行されます。
+-->
+<script id="scenario-script">
+  window.SCENARIO_DATA = {
+    // ===== シナリオ設定 =====
+    config: {
+      move: {
+        // 消火時のロボットの停止距離を20mに延長します。
+        fireStopDistance: 20.0
+      },
+      targets: [
+        // 各ターゲットの座標を離して再配置しました。
+        { id: 'BlockingDebris', type: 'debris', position: { x: 30, y: 0, z: -20 }, count: 15 },
+        { id: 'MainFire', type: 'fire', position: { x: 60, y: 0, z: -40 }, scale: 1.3 },
+        { id: 'Survivor', type: 'survivor', position: { x: 65, y: 0, z: -45 } }
+      ]
+    },
+
+    // ===== アクションリスト =====
+    // 実行順序は変更ありませんが、各作業で横からのカメラに切り替わります。
+    actions: [
+      { command: 'wait', duration: 1500 },
+      { command: 'log', message: "災害救助ミッションを開始します。", duration: 4000 },
+      { command: 'wait', duration: 2000 },
+      { command: 'log', message: "要救助者への経路にがれきを確認。撤去作業を優先します。", duration: 4500 },
+      { command: 'goTo', targetId: 'BlockingDebris' },
+      { command: 'setCamera', mode: 'side', targetId: 'BlockingDebris' },
+      { command: 'removeDebris', targetId: 'BlockingDebris' },
+      { command: 'setCamera', mode: 'normal' },
+      { command: 'wait', duration: 1500 },
+      { command: 'log', message: "経路確保。続いて火災の消火活動へ移行します。", duration: 4500 },
+      { command: 'goTo', targetId: 'MainFire', approachType: 'fire' },
+      { command: 'setCamera', mode: 'side', targetId: 'MainFire' },
+      { command: 'extinguish', targetId: 'MainFire' },
+      { command: 'wait', duration: 1000 },
+      { command: 'log', message: "鎮火を確認。直ちに人命救助へ向かいます。", duration: 4500 },
+      { command: 'setCamera', mode: 'normal' },
+      { command: 'goTo', targetId: 'Survivor' },
+      { command: 'setCamera', mode: 'side', targetId: 'Survivor' },
+      { command: 'rescue', targetId: 'Survivor' },
+      { command: 'setCamera', mode: 'normal' },
+      { command: 'wait', duration: 4000 },
+      { command: 'succeed', message: "ミッションコンプリート。全ての救助活動が完了しました。" }
+    ]
+  };
+</script>
+<!-- =================================================================================== -->
+<!-- ========================= ▲▲▲ 可変部分 (ここまで) ▲▲▲ ============================ -->
+<!-- =================================================================================== -->
+
+
+<!-- ライブラリ読み込み -->
+<script src="https://cdn.jsdelivr.net/npm/es-module-shims@1.10.0/dist/es-module-shims.min.js" crossorigin="anonymous"></script>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.158.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.158.0/examples/jsm/"
+  }
+}
+</script>
+
+<!-- シェーダー (簡略化) -->
+<script type="x-shader/x-vertex" id="fxFireVert">
+  uniform float uTime; uniform float uSize; attribute float aLife; attribute vec3 aVel; varying float vA;
+  void main(){ float t=mod(uTime,aLife); float p=t/aLife; vA=4.*p*(1.-p); vec3 np=position+aVel*t; np.x+=sin(t*2.8)*.25; np.z+=cos(t*2.7)*.25;
+  vec4 mv=modelViewMatrix*vec4(np,1.); gl_Position=projectionMatrix*mv; gl_PointSize=uSize*(.3+(1.-vA)); }
+</script>
+<script type="x-shader/x-fragment" id="fxFireFrag">
+  uniform vec3 uColor; uniform sampler2D uTex; varying float vA; void main(){ vec4 t=texture2D(uTex,gl_PointCoord); gl_FragColor=vec4(uColor*t.rgb,t.a*vA); }
+</script>
+<script type="x-shader/x-vertex" id="fxWaterVert">
+  uniform float uTime; attribute float aStart; attribute vec3 aVel; varying float vOn; void main(){ float t=max(0.,uTime-aStart); vec3 g=vec3(0.,-9.8,0.);
+  vec3 np=position+aVel*t+.5*g*t*t; vOn=step(0.,np.y); if(vOn<.5)np=vec3(0.,9999.,0.); vec4 mv=modelViewMatrix*vec4(np,1.);
+  gl_Position=projectionMatrix*mv; gl_PointSize=2.6; }
+</script>
+<script type="x-shader/x-fragment" id="fxWaterFrag">
+  uniform vec3 uColor; uniform sampler2D uTex; varying float vOn; void main(){ vec4 t=texture2D(uTex,gl_PointCoord); gl_FragColor=vec4(uColor,t.a*vOn); }
+</script>
+
+</head>
+
+<body>
+<div id="app">
+  <div class="ui-overlay loading" id="loading"><div class="spinner"></div><div id="loadingText">システム初期化中...</div></div>
+  <div class="ui-overlay mission-result-overlay" id="mission-result-overlay">
+    <div class="mission-result-message" id="mission-result-message">
+      <h3 id="mission-result-title">ミッション結果</h3>
+      <p id="mission-result-reason">理由不明</p>
+      <!-- 【追加】リスタートボタン -->
+      <button id="restart-button">リスタート</button>
+    </div>
+  </div>
+</div>
+<div id="debris-fall-overlay"></div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+// ===================================================================================
+// ========================= ▼▼▼ 固定部分 ここから ▼▼▼ ===============================
+// ===================================================================================
+// このセクションのコードは、シミュレータの基本的な枠組みです。
+// 可変部分のシナリオデータを解釈し、3D空間で実行する役割を担います。
+// ===================================================================================
+
+/* =============
+  グローバル変数
+  ============= */
+const loadingText = document.getElementById('loadingText');
+const stepLog = (t) => { loadingText.textContent = t; console.log('[INIT]', t); };
+
+let scene, camera, renderer, pmrem, envMap;
+let robot = null;
+const targets = { debris: new Map(), fires: new Map(), survivors: new Map() };
+let running = true;
+let missionFinishedFlag = false;
+const clock = new THREE.Clock();
+let fx = { fireSystems: [], water: null, dust: null };
+let camMode = 'normal';
+let sideTargetWorld = new THREE.Vector3();
+let actionMessageDiv = null;
+let navigatorTrack = null;
+let CONFIG = {};
+
+/* =============
+  基本設定
+ ============= */
+const DEFAULT_CONFIG = {
+  move: {
+    stopDistance: 7.0,
+    rotateSpeed: THREE.MathUtils.degToRad(180),
+    driveSpeed: 20,
+    fireStopDistance: 12.0 // 消火時の停止距離のデフォルト値
+  },
+  camera: {
+    normal: { backDist: 30, backHeight: 22, ahead: 12, lerp: 0.06 },
+    side: { dist: 25, height: 12, lerp: 0.08 }
+  },
+  effects: {
+    waterSprayMs: 7000
+  }
+};
+
+
+/* ======= ユーティリティ関数 ======= */
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const easeInOutCubic = t => t < .5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+const clamp = (n, a, b) => Math.max(a, Math.min(b, n));
+
+function log(m, duration = 4000) {
+    if (!actionMessageDiv) {
+        actionMessageDiv = document.createElement('div');
+        actionMessageDiv.className = 'action-display';
+        document.getElementById('app').appendChild(actionMessageDiv);
+    }
+    actionMessageDiv.textContent = m;
+    actionMessageDiv.classList.add('visible');
+    if (duration > 0) setTimeout(() => actionMessageDiv.classList.remove('visible'), duration - 500);
+    console.log(`[ACTION] ${m}`);
+}
+
+function createFullScreenDebrisFall() {
+    const overlay = document.getElementById('debris-fall-overlay');
+    if (!overlay) return;
+    overlay.style.display = 'block';
+    const particles = [];
+    overlay.innerHTML = '';
+    for (let i = 0; i < 150; i++) {
+        const p = document.createElement('div');
+        p.className = 'debris-particle';
+        const size = Math.random() * 35 + 8;
+        p.style.width = `${size}px`; p.style.height = `${size}px`;
+        const x = Math.random() * window.innerWidth;
+        const y = -Math.random() * window.innerHeight - size;
+        p.style.left = `${x}px`; p.style.transform = `translateY(${y}px)`;
+        overlay.appendChild(p);
+        particles.push({ el: p, y: y, s: Math.random()*6+4, r: Math.random()*360, rs: (Math.random()-.5)*8 });
+    }
+    function animate() {
+        particles.forEach(p => {
+            p.y += p.s; p.r += p.rs;
+            p.el.style.transform = `translateY(${p.y}px) rotate(${p.r}deg)`;
+            if (p.y > window.innerHeight) { p.y = -40; p.el.style.left = `${Math.random()*window.innerWidth}px`; }
+        });
+        if (missionFinishedFlag) requestAnimationFrame(animate);
+    }
+    animate();
+}
+
+function showMissionResult(isSuccess, reason) {
+  if (missionFinishedFlag) return;
+  missionFinishedFlag = true;
+  running = false;
+  
+  const overlay = document.getElementById('mission-result-overlay');
+  const messageBox = document.getElementById('mission-result-message');
+  const titleEl = document.getElementById('mission-result-title');
+  const reasonEl = document.getElementById('mission-result-reason');
+
+  if (isSuccess) {
+    console.log(`ミッション成功: ${reason}`);
+    titleEl.textContent = "ミッション成功";
+    messageBox.classList.add('success');
+    reasonEl.textContent = reason;
+  } else {
+    console.error(`ミッション失敗: ${reason}`);
+    titleEl.textContent = "ミッション失敗";
+    messageBox.classList.add('failed');
+    reasonEl.textContent = reason;
+    createFullScreenDebrisFall();
+  }
+  
+  overlay.classList.add('visible');
+  if (actionMessageDiv) actionMessageDiv.classList.remove('visible');
+
+  // 【追加】リスタートボタンに機能を設定
+  const restartButton = document.getElementById('restart-button');
+  restartButton.addEventListener('click', () => {
+    location.reload();
+  });
+}
+
+
+function shakeCamera(intensity, duration) {
+    const t0 = performance.now();
+    const originalPosition = camera.position.clone();
+    function shake() {
+        if (!running && missionFinishedFlag) return;
+        const elapsed = performance.now() - t0;
+        if (elapsed > duration) { camera.position.copy(originalPosition); return; }
+        const progress = 1 - (elapsed / duration);
+        const damper = easeInOutCubic(progress);
+        camera.position.x = originalPosition.x + (Math.random() - 0.5) * intensity * damper;
+        camera.position.y = originalPosition.y + (Math.random() - 0.5) * intensity * damper;
+        requestAnimationFrame(shake);
+    }
+    shake();
+}
+
+/* ===== 初期化シーケンス ===== */
+window.addEventListener('DOMContentLoaded', () => {
+  (async () => {
+    try {
+      if (!window.SCENARIO_DATA) throw new Error("シナリオデータが見つかりません。");
+      // DEFAULT_CONFIGとシナリオのconfigをマージ
+      CONFIG = {
+        ...DEFAULT_CONFIG,
+        ...(window.SCENARIO_DATA.config || {}),
+        move: { ...DEFAULT_CONFIG.move, ...(window.SCENARIO_DATA.config?.move || {}) }
+      };
+      
+      stepLog('3Dエンジンを初期化中...'); await initThree();
+      stepLog('ジオラマを構築中...'); await buildDiorama();
+      stepLog('救助ロボットを生成中...'); await createRescueRobot();
+      stepLog('災害ターゲットを生成中...'); await createTargetsFromConfig();
+      stepLog('特殊効果を初期化中...'); await initEffects();
+      stepLog('ナビゲーションシステムを起動中...'); navigatorTrack = new TrackNavigator(robot);
+
+      document.getElementById('loading').style.display = 'none';
+      startLoop();
+      runScenarioFromActions(window.SCENARIO_DATA.actions);
+
+    } catch (e) {
+        console.error(e);
+        showMissionResult(false, '初期化に失敗しました: ' + (e?.message || e));
+    }
+  })();
+});
+
+/* ===== Three.js とジオラマの初期化 (簡略化) ===== */
+async function initThree() {
+  scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x0a0a0a);
+  scene.fog = new THREE.Fog(0x0a0a0a, 60, 200);
+  camera = new THREE.PerspectiveCamera(60, innerWidth/innerHeight, 0.1, 1000);
+  camera.position.set(0, 25, 45);
+  renderer = new THREE.WebGLRenderer({ antialias:true, powerPreference:'high-performance' });
+  renderer.setSize(innerWidth, innerHeight);
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+  renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1.0;
+  document.getElementById('app').appendChild(renderer.domElement);
+  pmrem = new THREE.PMREMGenerator(renderer);
+  envMap = pmrem.fromScene(new RoomEnvironment(renderer), 0.04).texture;
+  scene.environment = envMap;
+  scene.add(new THREE.AmbientLight(0x404040, 1.5));
+  const sun = new THREE.DirectionalLight(0xffeedd, 2.5);
+  sun.position.set(50, 70, 30);
+  sun.castShadow = true; sun.shadow.mapSize.set(2048, 2048);
+  Object.assign(sun.shadow.camera, { near: 10, far: 200, left: -80, right: 80, top: 80, bottom: -80 });
+  scene.add(sun);
+  addEventListener('resize', () => {
+    camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight);
+  });
+}
+async function buildDiorama() {
+    const groundCanvas = document.createElement('canvas');
+    groundCanvas.width = 512; groundCanvas.height = 512;
+    const ctx = groundCanvas.getContext('2d');
+    ctx.fillStyle = '#5a524c'; ctx.fillRect(0,0,512,512);
+    for(let i=0;i<80;i++){ ctx.fillStyle=`rgba(85,107,47,${Math.random()*.4+.2})`; ctx.beginPath(); ctx.arc(Math.random()*512,Math.random()*512,Math.random()*50+20,0,Math.PI*2); ctx.fill(); }
+    ctx.strokeStyle='rgba(0,0,0,0.4)'; ctx.lineWidth=1.5;
+    for(let i=0;i<25;i++){ ctx.beginPath(); const x1=Math.random()*512,y1=Math.random()*512,len=Math.random()*100+50,ang=Math.random()*Math.PI*2; ctx.moveTo(x1,y1); ctx.lineTo(x1+Math.cos(ang)*len, y1+Math.sin(ang)*len); ctx.stroke(); }
+    const groundTexture = new THREE.CanvasTexture(groundCanvas);
+    groundTexture.wrapS = groundTexture.wrapT = THREE.RepeatWrapping; groundTexture.repeat.set(8, 8);
+    const ground = new THREE.Mesh(new THREE.PlaneGeometry(400, 400), new THREE.MeshStandardMaterial({ map: groundTexture, roughness: 0.9 }));
+    ground.rotation.x = -Math.PI / 2; ground.receiveShadow = true; scene.add(ground);
+    const rubble = new THREE.InstancedMesh(new THREE.BoxGeometry(1,1,1), new THREE.MeshStandardMaterial({color:0x6b7280, roughness:.85}), 1000);
+    rubble.castShadow = true; rubble.receiveShadow = true; scene.add(rubble);
+    const m4 = new THREE.Matrix4();
+    for (let i = 0; i < 1000; i++) { const s= .5+Math.random()*2.5, a=Math.random()*Math.PI*2, d=20+Math.random()*150, x=Math.cos(a)*d, z=Math.sin(a)*d; m4.compose(new THREE.Vector3(x,s*.4,z), new THREE.Quaternion().setFromEuler(new THREE.Euler(Math.random(),Math.random(),Math.random())), new THREE.Vector3(s,s,s)); rubble.setMatrixAt(i,m4); }
+    for(let i = 0; i < 20; i++) { const w=8+Math.random()*20, h=20+Math.random()*60, d=8+Math.random()*20; const b=new THREE.Mesh(new THREE.BoxGeometry(w,h,d), new THREE.MeshStandardMaterial({color:new THREE.Color().setHSL(.1,.05,.2+Math.random()*.2),roughness:.8})); const an=Math.random()*Math.PI*2, r=80+Math.random()*100; b.position.set(Math.cos(an)*r,h/2,Math.sin(an)*r); b.castShadow=true; b.receiveShadow=true; scene.add(b); }
+    const ldGeo = new THREE.BoxGeometry(1,1,1), ldMat = new THREE.MeshStandardMaterial({color:0x505050,roughness:0.9});
+    for (let i = 0; i < 15; i++) { const sx=4+Math.random()*12, sy=.5+Math.random()*1.5, sz=4+Math.random()*12; const ld=new THREE.Mesh(ldGeo,ldMat); ld.scale.set(sx,sy,sz); const an=Math.random()*Math.PI*2, r=25+Math.random()*50; ld.position.set(Math.cos(an)*r, sy/2, Math.sin(an)*r); ld.rotation.set(Math.random(),Math.random(),Math.random()); ld.castShadow=true; ld.receiveShadow=true; scene.add(ld); }
+}
+async function createRescueRobot() {
+    robot={mesh:new THREE.Group(),parts:{},state:{treadScroll:0}}; const m={red:new THREE.MeshPhysicalMaterial({color:0xcf2a27,metalness:.6,roughness:.3,clearcoat:.5}),dark:new THREE.MeshPhysicalMaterial({color:0x1f2124,metalness:.8,roughness:.4}),yellow:new THREE.MeshPhysicalMaterial({color:0xf59e0b,metalness:.7,roughness:.2}),track:new THREE.MeshStandardMaterial({color:0x202327,metalness:.4,roughness:.75})};
+    const body = new THREE.Mesh(new THREE.BoxGeometry(5,1.5,8),m.dark); body.position.y=1; robot.mesh.add(body);
+    const tl=new THREE.Mesh(new THREE.BoxGeometry(1.4,2,9),m.track); tl.position.set(-3,1,0); robot.mesh.add(tl); const tr=tl.clone(); tr.position.x=3; robot.mesh.add(tr);
+    const up=new THREE.Group(); up.position.set(0,1.75,-.5); robot.mesh.add(up); const cab=new THREE.Mesh(new THREE.BoxGeometry(3.5,2.5,4.5),m.red); cab.position.y=1.25; up.add(cab);
+    const boomG=new THREE.Group(); boomG.position.set(0,1.2,2.25); const boom=new THREE.Mesh(new THREE.BoxGeometry(1,1,7),m.yellow); boom.position.z=3.5; boomG.add(boom);
+    const armG=new THREE.Group(); armG.position.set(0,0,7); const arm=new THREE.Mesh(new THREE.BoxGeometry(.8,.8,5),m.red); arm.position.z=2.5; armG.add(arm);
+    const bucketG=new THREE.Group(); bucketG.position.set(0,0,5); const bucket=new THREE.Mesh(new THREE.BoxGeometry(3,1.5,1.2),m.yellow); bucket.position.set(0,-.3,.8); bucketG.add(bucket);
+    armG.add(bucketG); boomG.add(armG); up.add(boomG); robot.parts={bucket:bucketG,boom:boomG,arm:armG};
+    const hl=new THREE.SpotLight(0xffffff,5,50,Math.PI/6,.5,1); hl.position.set(0,1.5,4); hl.target.position.set(0,0,20); robot.mesh.add(hl, hl.target);
+    robot.mesh.traverse(o=>{if(o.isMesh){o.castShadow=true;o.receiveShadow=true;}}); scene.add(robot.mesh);
+}
+function spawnDebrisGroup(pos, id, n) { const g=new THREE.Group(); for(let i=0;i<n;i++){ const s=1+Math.random()*2.5; const m=new THREE.Mesh(new THREE.BoxGeometry(s,s,s), new THREE.MeshStandardMaterial({color:new THREE.Color().setHSL(.1,.2,.3+Math.random()*.3), roughness:.9})); m.position.set((Math.random()-.5)*6,s*.5,(Math.random()-.5)*6); m.rotation.y=Math.random()*Math.PI; m.castShadow=true; g.add(m); } g.position.copy(pos); g.userData={type:'debris',id}; scene.add(g); return g;}
+function spawnFire(pos, id, scale) { const g=new THREE.Group(); const l=new THREE.PointLight(0xff8833,8*scale,35*scale); l.position.y=4*scale; l.castShadow=true; g.add(l); g.position.copy(pos); const f=new FireSystem(new THREE.Vector3(pos.x,pos.y+.5,pos.z),scale); fx.fireSystems.push(f); g.userData={type:'fire',id,light:l,fxFire:f}; scene.add(g); return g; }
+function spawnSurvivor(pos, id) {
+    const g = new THREE.Group();
+    const mat = new THREE.MeshStandardMaterial({ color: 0xff6600, roughness: 0.7 });
+    const torso = new THREE.Mesh(new THREE.BoxGeometry(1.2, 2, 0.7), mat);
+    torso.position.y = 1;
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.5, 16, 16), mat);
+    head.position.y = 2.0 + 0.5;
+    g.add(torso);
+    g.add(head);
+    g.position.copy(pos);
+    g.userData = { type: 'survivor', id, originalColor: mat.color.clone() };
+    g.traverse(o => { if (o.isMesh) o.castShadow = true; });
+    scene.add(g);
+    return g;
+}
+
+/* ===== ターゲット生成 ===== */
+function createTargetsFromConfig() {
+    if (!CONFIG.targets) return;
+    for (const target of CONFIG.targets) {
+        const pos = new THREE.Vector3(target.position.x, target.position.y, target.position.z);
+        if (target.type === 'fire') {
+            targets.fires.set(target.id, spawnFire(pos, target.id, target.scale));
+        } else if (target.type === 'debris') {
+            targets.debris.set(target.id, spawnDebrisGroup(pos, target.id, target.count));
+        } else if (target.type === 'survivor') {
+            targets.survivors.set(target.id, spawnSurvivor(pos, target.id));
+        }
+    }
+}
+
+/* ===== 特殊効果クラス (簡略化) ===== */
+class ParticleSystem{constructor(c){const N=c.count,geo=new THREE.BufferGeometry(),pos=new Float32Array(N*3),life=new Float32Array(N),vel=new Float32Array(N*3);for(let i=0;i<N;i++)c.initParticle(i,pos,life,vel);geo.setAttribute('position',new THREE.BufferAttribute(pos,3));geo.setAttribute('aLife',new THREE.BufferAttribute(life,1));geo.setAttribute('aVel',new THREE.BufferAttribute(vel,3));const tex=ParticleSystem.makeRadialTex(c.texSize,c.gradient);this.mat=new THREE.ShaderMaterial({uniforms:{uTime:{value:0},uSize:{value:c.size},uColor:{value:c.color},uTex:{value:tex}},vertexShader:c.vertexShader,fragmentShader:c.fragmentShader,blending:c.blending||THREE.NormalBlending,depthWrite:c.depthWrite!==undefined?c.depthWrite:!0,transparent:!0});this.points=new THREE.Points(geo,this.mat);if(c.origin)this.points.position.copy(c.origin);scene.add(this.points);this.visible=!0}static makeRadialTex(n,g){const c=document.createElement('canvas');c.width=c.height=n;const x=c.getContext('2d'),r=x.createRadialGradient(n/2,n/2,0,n/2,n/2,n/2);g.forEach(s=>r.addColorStop(s.offset,s.color));x.fillStyle=r;x.fillRect(0,0,n,n);return new THREE.CanvasTexture(c)}update(t){if(this.visible)this.mat.uniforms.uTime.value=t}setVisible(v){this.visible=v;this.points.visible=v}}
+class FireSystem extends ParticleSystem{constructor(o,s=1){super({count:3000,size:28*s,color:new THREE.Color(0xff7a2a),origin:o,texSize:128,gradient:[{offset:0,color:'rgba(255,255,255,1)'},{offset:.6,color:'rgba(255,180,120,.6)'},{offset:1,color:'rgba(255,255,255,0)'}],vertexShader:document.getElementById('fxFireVert').textContent,fragmentShader:document.getElementById('fxFireFrag').textContent,blending:THREE.AdditiveBlending,depthWrite:!1,initParticle:(i,p,l,v)=>{const r=Math.random()*2.2*s,a=Math.random()*Math.PI*2;p[i*3]=Math.cos(a)*r;p[i*3+1]=Math.random()*.8;p[i*3+2]=Math.sin(a)*r;l[i]=1.2+Math.random()*1.6;v[i*3+1]=(2.5+Math.random()*1.5)*s}})}}
+class DustSystem extends ParticleSystem{constructor(o,c,r){super({count:c,size:80,color:new THREE.Color(0x8c7853),origin:o,texSize:64,gradient:[{offset:0,color:'rgba(200,200,200,0.8)'},{offset:1,color:'rgba(200,200,200,0)'}],vertexShader:document.getElementById('fxFireVert').textContent,fragmentShader:document.getElementById('fxFireFrag').textContent,blending:THREE.NormalBlending,depthWrite:!1,initParticle:(i,p,l,v)=>{const R=Math.random()*r,a=Math.random()*Math.PI*2,h=Math.random()*r*.5;p[i*3]=Math.cos(a)*R;p[i*3+1]=h;p[i*3+2]=Math.sin(a)*R;l[i]=2.5+Math.random()*2;v.set([(Math.random()-.5)*.5,.5+Math.random()*.5,(Math.random()-.5)*.5],i*3)}});setTimeout(()=>this.setVisible(!1),4500)}}
+class WaterSystem{constructor(){this.geo=new THREE.BufferGeometry();const t=ParticleSystem.makeRadialTex(64,[{offset:0,color:'rgba(255,255,255,1)'},{offset:1,color:'rgba(255,255,255,0)'}]);this.mat=new THREE.ShaderMaterial({uniforms:{uTime:{value:0},uColor:{value:new THREE.Color(0x7fb7ff)},uTex:{value:t}},vertexShader:document.getElementById('fxWaterVert').textContent,fragmentShader:document.getElementById('fxWaterFrag').textContent,transparent:!0,depthWrite:!1,blending:THREE.AdditiveBlending});this.points=new THREE.Points(this.geo,this.mat);this.points.visible=!1;scene.add(this.points);this.N=4000;this.active=!1}start(n,t){this.nozzleFn=n;this.targetFn=t;this.t0=clock.getElapsedTime();this.lastCfg=this.t0;this.configure(this.nozzleFn(),this.targetFn())}configure(n,t){const p=new Float32Array(this.N*3),s=new Float32Array(this.N),v=new Float32Array(this.N*3),d=new THREE.Vector3().subVectors(t,n).normalize();for(let i=0;i<this.N;i++){p.set([n.x,n.y,n.z],i*3);s[i]=i*2.8/this.N*.12;const D=d.clone().add(new THREE.Vector3((Math.random()-.5)*.16,(Math.random()-.5)*.16,(Math.random()-.5)*.16)).normalize().multiplyScalar(16+(Math.random()-.5)*3);v.set([D.x,D.y,D.z],i*3)}this.geo.setAttribute('position',new THREE.BufferAttribute(p,3));this.geo.setAttribute('aStart',new THREE.BufferAttribute(s,1));this.geo.setAttribute('aVel',new THREE.BufferAttribute(v,3));this.points.visible=!0;this.active=!0}update(t){if(this.active){this.mat.uniforms.uTime.value=t-this.t0;if(t-this.lastCfg>.16){this.configure(this.nozzleFn(),this.targetFn());this.lastCfg=t}}}stop(){this.active=!1;this.points.visible=!1}}
+function initEffects(){ fx.water = new WaterSystem(); }
+
+/* ===== カメラとメインループ ===== */
+function updateCamera() {
+    if (!robot || missionFinishedFlag) return;
+    const fwd = new THREE.Vector3(0,0,1).applyQuaternion(robot.mesh.quaternion);
+    let desiredPos;
+    if (camMode === 'normal') {
+        const c = CONFIG.camera.normal;
+        desiredPos = robot.mesh.position.clone().addScaledVector(fwd, -c.backDist).add(new THREE.Vector3(0, c.backHeight, 0));
+        camera.position.lerp(desiredPos, c.lerp);
+        camera.lookAt(robot.mesh.position.clone().addScaledVector(fwd, c.ahead).add(new THREE.Vector3(0,2.2,0)));
+    } else if (camMode === 'side') {
+        const c = CONFIG.camera.side;
+        const toTarget = new THREE.Vector3().subVectors(sideTargetWorld, robot.mesh.position).setY(0).normalize();
+        const lateral = new THREE.Vector3(-toTarget.z, 0, toTarget.x);
+        desiredPos = robot.mesh.position.clone().addScaledVector(lateral, c.dist).add(new THREE.Vector3(0, c.height, 0));
+        camera.position.lerp(desiredPos, c.lerp);
+        const lookAtPos = robot.mesh.position.clone().lerp(sideTargetWorld, 0.4).add(new THREE.Vector3(0, 1.5, 0));
+        camera.lookAt(lookAtPos);
+    }
+}
+function startLoop() {
+  (function loop() {
+    if (!running) { if (missionFinishedFlag) renderer.render(scene, camera); return; }
+    const t = clock.getElapsedTime();
+    if (robot) updateCamera();
+    fx.fireSystems.forEach(s => s.update(t));
+    if (fx.water) fx.water.update(t);
+    if (fx.dust) fx.dust.update(t);
+    renderer.render(scene, camera);
+    requestAnimationFrame(loop);
+  })();
+}
+
+/* ===== ナビゲーションとアクションシーケンス ===== */
+class TrackNavigator {
+    constructor(r) { this.robot = r; }
+    async goTo(targetPos, type) {
+        const stopDist = (type === 'fire') ? CONFIG.move.fireStopDistance : (type === 'survivor' ? 8.0 : CONFIG.move.stopDistance);
+        const cur = this.robot.mesh.position.clone();
+        const dirTo = new THREE.Vector3().subVectors(targetPos, cur).normalize();
+        let stopPoint = targetPos.clone().addScaledVector(dirTo, -stopDist);
+        
+        // 人命救助時は、対象の真横に回り込むように停止位置を調整
+        if (type === 'survivor') {
+            const rightVec = new THREE.Vector3().crossVectors(dirTo, new THREE.Vector3(0, 1, 0)).normalize();
+            stopPoint.addScaledVector(rightVec, 3.5); // 3.5m右にずれてアプローチ
+        }
+
+        const dir = new THREE.Vector3().subVectors(stopPoint, cur).normalize();
+        if (dir.lengthSq() > 0.001) await this.rotateTo(dir);
+        await this.driveStraight(cur, stopPoint);
+    }
+    rotateTo(dir) { return new Promise(r => { const tQ=new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0,0,1),dir),q0=this.robot.mesh.quaternion.clone(),a=q0.angleTo(tQ),d=Math.max(200,a/CONFIG.move.rotateSpeed*1e3),t0=performance.now(); (function t(){if(!running)return;const p=clamp((performance.now()-t0)/d,0,1);q0.slerp(tQ,easeInOutCubic(p));robot.mesh.quaternion.copy(q0);if(p<1)requestAnimationFrame(t);else r()})() }); }
+    driveStraight(a, b) { return new Promise(r => { const d=a.distanceTo(b),dur=Math.max(200,d/CONFIG.move.driveSpeed*1e3),t0=performance.now();(function t(){if(!running)return;const p=clamp((performance.now()-t0)/dur,0,1);robot.mesh.position.lerpVectors(a,b,easeInOutCubic(p));if(p<1)requestAnimationFrame(t);else r()})() }); }
+}
+async function seqExtinguish(fire) {
+    await animateArmTo({ boom:-0.15, arm:0.65, bucket:-0.1 }, 250);
+    const getNozzle = () => robot.parts.bucket.getWorldPosition(new THREE.Vector3()).add(new THREE.Vector3(0,0,1.5));
+    const getTarget = () => fire.position.clone().add(new THREE.Vector3(Math.sin(clock.getElapsedTime()*2)*2, 2.5, 0));
+    fx.water.start(getNozzle, getTarget);
+    const tStart = performance.now();
+    while(running && performance.now() - tStart < CONFIG.effects.waterSprayMs) {
+        if (fire.userData.light) fire.userData.light.intensity = Math.max(0, 8 * (1-(performance.now()-tStart)/CONFIG.effects.waterSprayMs));
+        await sleep(50);
+    }
+    if (!running) { fx.water.stop(); return; }
+    fx.water.stop();
+    if (fire.userData.fxFire) fire.userData.fxFire.setVisible(false);
+    await animateArmTo({ boom:0, arm:0, bucket:0 }, 300);
+}
+function animateArmTo(target, ms) { return new Promise(r=>{ const t0=performance.now(),i={b:robot.parts.boom.rotation.x,a:robot.parts.arm.rotation.x,k:robot.parts.bucket.rotation.x}; (function t(){if(!running)return;const p=clamp((performance.now()-t0)/ms,0,1),e=easeInOutCubic(p);robot.parts.boom.rotation.x=THREE.MathUtils.lerp(i.b,target.boom,e);robot.parts.arm.rotation.x=THREE.MathUtils.lerp(i.a,target.arm,e);robot.parts.bucket.rotation.x=THREE.MathUtils.lerp(i.k,target.bucket,e);if(p<1)requestAnimationFrame(t);else r()})() });}
+async function seqCollapseDebris(debrisGroup) {
+    log("！警告: 周囲のがれきが崩落します！", 3000);
+    shakeCamera(0.8, 2500);
+    fx.dust = new DustSystem(debrisGroup.position, 1500, 8);
+    const children = [...debrisGroup.children];
+    await Promise.all(children.map(mesh => new Promise(resolve => {
+        const t0=performance.now(),dur=800+Math.random()*700,sP=mesh.position.clone(),eP=new THREE.Vector3(sP.x+(Math.random()-.5)*8,.1,sP.z+(Math.random()-.5)*8),sR=mesh.quaternion.clone(),eR=new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(Math.random()-.5,1,Math.random()-.5).normalize(),(Math.random()-.5)*Math.PI*2);
+        (function tick() { if(missionFinishedFlag)return resolve(); const p=Math.min(1,(performance.now()-t0)/dur),e=easeInOutCubic(p); mesh.position.lerpVectors(sP,eP,e); mesh.quaternion.slerpQuaternions(sR,eR,e); if(p<1)requestAnimationFrame(tick); else resolve(); })()
+    })));
+}
+async function seqRemoveDebris(debrisGroup) {
+    log("がれき撤去作業を開始...", 4000);
+    // 1. アームを地面近くまで下ろす
+    await animateArmTo({ boom: 0.4, arm: 1.2, bucket: -0.8 }, 1500);
+    await sleep(500);
+    
+    // 2. がれきを前方に押し出す
+    const children = [...debrisGroup.children];
+    const forwardVec = new THREE.Vector3(0,0,1).applyQuaternion(robot.mesh.quaternion);
+    await Promise.all(children.map(mesh => new Promise(resolve => {
+        const t0 = performance.now(), dur = 1500, sP = mesh.position.clone();
+        const eP = sP.clone().addScaledVector(forwardVec, 8.0 + (Math.random() - 0.5) * 4);
+        eP.y = sP.y; // 高さは変えない
+        (function tick() {
+            if (!running) return resolve();
+            const p = Math.min(1, (performance.now() - t0) / dur), e = easeInOutCubic(p);
+            mesh.position.lerpVectors(sP, eP, e);
+            if (p < 1) requestAnimationFrame(tick); else resolve();
+        })();
+    })));
+
+    // 3. アームを元の位置に戻す
+    await animateArmTo({ boom: 0, arm: 0, bucket: 0 }, 1000);
+}
+// 【変更点】人命救助のアニメーションを「吸引」に変更
+async function seqRescueSurvivor(survivor) {
+    log("要救助者の安全を確保します...", 4000);
+    // 1. アームを救助準備位置へ
+    await animateArmTo({ boom: 0.2, arm: 0.5, bucket: -0.2 }, 1500);
+    
+    // 2. 吸引アニメーション
+    await new Promise(resolve => {
+        const t0 = performance.now(), 
+              dur = 2500, 
+              startPos = survivor.position.clone(),
+              startScale = survivor.scale.clone(),
+              // ロボットのバケット(先端)部分をターゲット位置にする
+              targetPos = robot.parts.bucket.getWorldPosition(new THREE.Vector3()),
+              targetScale = new THREE.Vector3(0.01, 0.01, 0.01);
+
+        (function tick() {
+            if (!running) return resolve();
+            const p = Math.min(1, (performance.now() - t0) / dur);
+            const e = easeInOutCubic(p);
+            
+            survivor.position.lerpVectors(startPos, targetPos, e);
+            survivor.scale.lerpVectors(startScale, targetScale, e);
+            
+            if (p < 1) {
+                requestAnimationFrame(tick);
+            } else {
+                survivor.visible = false; // アニメーション完了後に非表示にする
+                resolve();
+            }
+        })();
+    });
+
+    // 3. アームを元の位置に戻す
+    await animateArmTo({ boom: 0, arm: 0, bucket: 0 }, 1500);
+}
+
+
+/* ===== シナリオ実行エンジン ===== */
+async function runScenarioFromActions(actions) {
+    try {
+        for (const action of actions) {
+            if (!running) break;
+            const target = action.targetId ? (targets.fires.get(action.targetId) || targets.debris.get(action.targetId) || targets.survivors.get(action.targetId)) : null;
+
+            switch (action.command) {
+                case 'log':
+                    log(action.message, action.duration);
+                    break;
+                case 'wait':
+                    await sleep(action.duration);
+                    break;
+                case 'goTo':
+                    if (target) await navigatorTrack.goTo(target.position, target.userData.type);
+                    break;
+                case 'setCamera':
+                    if (target) sideTargetWorld.copy(target.position);
+                    camMode = action.mode;
+                    break;
+                case 'extinguish':
+                    if (target && target.userData.type === 'fire') {
+                        const promise = seqExtinguish(target);
+                        if (!action.nonBlocking) await promise;
+                    }
+                    break;
+                case 'collapse':
+                    if (target && target.userData.type === 'debris') await seqCollapseDebris(target);
+                    break;
+                case 'removeDebris':
+                    if (target && target.userData.type === 'debris') await seqRemoveDebris(target);
+                    break;
+                case 'rescue':
+                    if (target && target.userData.type === 'survivor') await seqRescueSurvivor(target);
+                    break;
+                case 'fail':
+                    showMissionResult(false, action.reason);
+                    break;
+                case 'succeed':
+                    showMissionResult(true, action.message);
+                    break;
+                default:
+                    console.warn(`未知のコマンド: ${action.command}`);
+            }
+        }
+    } catch (error) {
+        console.error("シナリオ実行中にエラーが発生:", error);
+        showMissionResult(false, `シナリオエラー: ${error.message}`);
+    }
+}
+
+// ===================================================================================
+// ========================= ▲▲▲ 固定部分 ここまで ▲▲▲ ===============================
+// ===================================================================================
+</script>
+</body>
+</html>
+
